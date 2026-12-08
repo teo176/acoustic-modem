@@ -16,7 +16,7 @@
 #define RX_SYMBOL   (FS_RX / MODEM_BAUD)   /* 320 örnek */
 #define SUB_N       (RX_SYMBOL / 4)        /* 80 örnek = 5 ms */
 
-typedef enum { RX_HUNT, RX_BLK } rx_state_t;
+typedef enum { RX_HUNT, RX_WAIT, RX_BLK } rx_state_t;
 #define CODED_MAX  104      /* en büyük kodlanmış veri: 13 blok x 8 bayt */
 
 /* ---- Verici durumu ---- */
@@ -34,10 +34,18 @@ static volatile uint8_t  tone_on;
 
 /* ---- Alici durumu ---- */
 static float    g_c0, g_c1;
-static float    q0_1, q0_2, q1_1, q1_2;
-static uint32_t sub_n, sub_tick;
-static float    e0h[4], e1h[4];
-static uint32_t hist[4];
+#define NPH      8
+#define RX_N     RX_SYMBOL            /* pencere = 1 sembol (100 baud: 160 örnek) */
+#define RX_STEP  (RX_N / NPH)         /* 20 örnek = 1,25 ms */
+
+static float    gq[NPH][4];           /* [faz]{q0_1, q0_2, q1_1, q1_2} */
+static float    ema[NPH];             /* faz başına marj ortalaması */
+static uint32_t hist[NPH];
+static uint32_t rx_cnt, rx_tick;
+static uint8_t  wait_left, best_ph, skip_next;
+static float    best_m;
+
+
 static bool     loopback = true;
 static uint32_t lb_div;
 
@@ -183,6 +191,11 @@ void modem_tone_off(void) { tone_on = 0; }
 
 /* ----------------------------- Alici ------------------------------- */
 
+static void hist_clear(void)
+{
+    for (int i = 0; i < NPH; i++) hist[i] = 0;
+}
+
 static void rx_bit(uint8_t b)
 {
     rx_shift = (uint16_t)((rx_shift << 1) | b);
@@ -196,7 +209,7 @@ static void rx_bit(uint8_t b)
         uint8_t len = raw[0];
         if (len == 0 || len > MODEM_MAX_PAYLOAD) {
             rx_state = RX_HUNT;
-            hist[0] = hist[1] = hist[2] = hist[3] = 0;
+            hist_clear();
             return;
         }
         rx_total = (uint8_t)(((len + 3U + 3U) / 4U) * 8U);
@@ -220,7 +233,7 @@ static void rx_bit(uint8_t b)
         rx_fixed = fixed;
         rx_ready = 1;
         rx_state = RX_HUNT;
-        hist[0] = hist[1] = hist[2] = hist[3] = 0;
+        hist_clear();
     }
 }
 
@@ -228,41 +241,68 @@ static void rx_process(int16_t xi)
 {
     float x = (float)xi * (1.0f / 32768.0f);
 
-    float t0 = x + g_c0 * q0_1 - q0_2;  q0_2 = q0_1;  q0_1 = t0;
-    float t1 = x + g_c1 * q1_1 - q1_2;  q1_2 = q1_1;  q1_1 = t1;
+    for (int k = 0; k < NPH; k++) {               /* 8 dedektör her örnekte ilerler */
+        float *q = gq[k];
+        float t0 = x + g_c0 * q[0] - q[1];  q[1] = q[0];  q[0] = t0;
+        float t1 = x + g_c1 * q[2] - q[3];  q[3] = q[2];  q[2] = t1;
+    }
 
-    if (++sub_n < SUB_N) return;
-    sub_n = 0;
+    if (++rx_cnt < RX_STEP) return;
+    rx_cnt = 0;
 
-    uint32_t ph = sub_tick & 3U;
-    e0h[ph] = q0_1 * q0_1 + q0_2 * q0_2 - g_c0 * q0_1 * q0_2;
-    e1h[ph] = q1_1 * q1_1 + q1_2 * q1_2 - g_c1 * q1_1 * q1_2;
-    q0_1 = q0_2 = q1_1 = q1_2 = 0.0f;
-    sub_tick++;
+    uint32_t ph = rx_tick++ & (NPH - 1U);         /* penceresi biten dedektör */
+    float *q = gq[ph];
+    float s0 = q[0] * q[0] + q[1] * q[1] - g_c0 * q[0] * q[1];
+    float s1 = q[2] * q[2] + q[3] * q[3] - g_c1 * q[2] * q[3];
+    q[0] = q[1] = q[2] = q[3] = 0.0f;             /* yeni pencere başlar */
 
-    float s0 = e0h[0] + e0h[1] + e0h[2] + e0h[3];
-    float s1 = e1h[0] + e1h[1] + e1h[2] + e1h[3];
+    float tot = s0 + s1;
+    float m = (tot > 1e-9f) ? fabsf(s1 - s0) / tot : 0.0f;
     uint8_t d = (s1 > s0) ? 1U : 0U;
 
+    ema[ph] += 0.25f * (m - ema[ph]);
     hist[ph] = (hist[ph] << 1) | d;
+    bool sync = ((hist[ph] & 0xFFFFU) == SYNC_WORD);
 
-    if (rx_state == RX_HUNT) {
-        if ((hist[ph] & 0xFFFFU) == SYNC_WORD) {
-            lock_ph = (uint8_t)ph;
+    switch (rx_state) {
+    case RX_HUNT:
+        if (sync) {
+            best_ph = (uint8_t)ph;
+            best_m = ema[ph];
+            wait_left = NPH - 1U;
+            rx_state = RX_WAIT;
+        }
+        break;
+
+    case RX_WAIT:                                  /* sync'i gören fazlar arasında en iyisi */
+        if (sync && ema[ph] > best_m) { best_ph = (uint8_t)ph; best_m = ema[ph]; }
+        if (--wait_left == 0U) {
+            lock_ph = best_ph;
             rx_state = RX_BLK;
-            rx_cn = 0;
-            rx_total = 0;
-            rx_bitcnt = 0;
-            rx_shift = 0;
+            rx_bitcnt = 0; rx_shift = 0; rx_cn = 0; rx_total = 0; skip_next = 0;
             st_sync++;
             mg_sum = 0.0f; mg_n = 0; mg_min = 1.0f;
         }
-    } else if (ph == lock_ph) {
-        float tot = s0 + s1;
-        float m = (tot > 1e-9f) ? fabsf(s1 - s0) / tot : 0.0f;
-        mg_sum += m; mg_n++;
-        if (m < mg_min) mg_min = m;
-        rx_bit(d);
+        break;
+
+    case RX_BLK:
+        if (ph == lock_ph) {
+            if (skip_next) { skip_next = 0; break; }
+            mg_sum += m; mg_n++;
+            if (m < mg_min) mg_min = m;
+            rx_bit(d);
+
+            if (rx_state == RX_BLK) {              /* komşu fazları izle */
+                uint8_t pl = (uint8_t)((lock_ph + NPH - 1U) & (NPH - 1U));
+                uint8_t pn = (uint8_t)((lock_ph + 1U) & (NPH - 1U));
+                if (ema[pn] > ema[lock_ph] + 0.03f && ema[pn] >= ema[pl]) {
+                    lock_ph = pn; skip_next = 1;   /* ileri kayma: aynı sembolün kopyasını atla */
+                } else if (ema[pl] > ema[lock_ph] + 0.03f) {
+                    lock_ph = pl;
+                }
+            }
+        }
+        break;
     }
 }
 /* Mikrofon buraya besler; loopback açıkken yok sayılır */

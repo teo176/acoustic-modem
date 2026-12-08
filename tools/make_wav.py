@@ -5,7 +5,7 @@ import wave
 import numpy as np
 
 FS = 48000
-F0, F1 = 1200.0, 2200.0          # modem.h ile ayni olmali
+F0, F1 = 1200.0, 2000.0          # modem.h ile ayni olmali
 PREAMBLE = [0xAA] * 4
 SYNC = [0x2D, 0xD4]
 
