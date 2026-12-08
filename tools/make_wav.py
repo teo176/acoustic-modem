@@ -19,12 +19,37 @@ def crc16_ccitt(data: bytes) -> int:
     return crc
 
 
+def ham_enc(n: int) -> int:
+    d1, d2, d3, d4 = n & 1, (n >> 1) & 1, (n >> 2) & 1, (n >> 3) & 1
+    p1, p2, p3 = d1 ^ d2 ^ d4, d1 ^ d3 ^ d4, d2 ^ d3 ^ d4
+    c = p1 | (p2 << 1) | (d1 << 2) | (p3 << 3) | (d2 << 4) | (d3 << 5) | (d4 << 6)
+    if bin(c).count("1") & 1:
+        c |= 0x80
+    return c
+
+
+def interleave8(cw):
+    out = [0] * 8
+    for i in range(8):
+        for j in range(8):
+            out[i] |= ((cw[j] >> i) & 1) << (7 - j)
+    return out
+
+
 def build_packet(msg: bytes) -> bytes:
     if not 1 <= len(msg) <= 48:
         raise ValueError("Mesaj 1..48 bayt olmali")
     body = bytes([len(msg)]) + msg
     crc = crc16_ccitt(body)
-    return bytes(PREAMBLE + SYNC) + body + bytes([crc >> 8, crc & 0xFF])
+    raw = body + bytes([crc >> 8, crc & 0xFF])
+    raw += bytes((-len(raw)) % 4)                    # 4 bayta tamamla
+    coded = []
+    for b in range(0, len(raw), 4):
+        cw = []
+        for by in raw[b:b + 4]:
+            cw += [ham_enc(by >> 4), ham_enc(by & 0x0F)]
+        coded += interleave8(cw)
+    return bytes(PREAMBLE + SYNC) + bytes(coded)
 
 
 def modulate(pkt: bytes, baud: int, volume: float) -> np.ndarray:

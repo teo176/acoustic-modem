@@ -16,7 +16,8 @@
 #define RX_SYMBOL   (FS_RX / MODEM_BAUD)   /* 320 örnek */
 #define SUB_N       (RX_SYMBOL / 4)        /* 80 örnek = 5 ms */
 
-typedef enum { RX_HUNT, RX_LEN, RX_DATA, RX_CRC } rx_state_t;
+typedef enum { RX_HUNT, RX_BLK } rx_state_t;
+#define CODED_MAX  104      /* en büyük kodlanmış veri: 13 blok x 8 bayt */
 
 /* ---- Verici durumu ---- */
 static int16_t  sine_lut[1024];
@@ -24,7 +25,7 @@ static uint32_t phase;
 static volatile uint32_t phase_inc;
 static float    amp;
 
-static uint8_t  tx_pkt[PREAMBLE_BYTES + 2 + 1 + MODEM_MAX_PAYLOAD + 2];
+static uint8_t  tx_pkt[PREAMBLE_BYTES + 2 + CODED_MAX];
 static volatile uint32_t tx_bits;
 static volatile uint32_t bit_idx;
 static volatile uint32_t sym_cnt;
@@ -44,9 +45,8 @@ static rx_state_t rx_state = RX_HUNT;
 static uint8_t  lock_ph;
 static uint16_t rx_shift;
 static uint8_t  rx_bitcnt;
-static uint8_t  rx_buf[MODEM_MAX_PAYLOAD + 1];   /* [0]=uzunluk, sonra veri */
-static uint8_t  rx_n, rx_idx;
-static uint16_t rx_crc;
+static uint8_t  rx_coded[CODED_MAX];
+static uint8_t  rx_cn, rx_total, rx_fixed;
 
 static volatile uint8_t rx_ready;
 static bool     rx_ok;
@@ -69,6 +69,54 @@ static uint16_t crc16_ccitt(const uint8_t *d, uint32_t n)
     return crc;
 }
 
+/* ---- Hamming(8,4) + interleaving ---- */
+static uint8_t ham_enc(uint8_t n)
+{
+    uint8_t d1 = n & 1U, d2 = (n >> 1) & 1U, d3 = (n >> 2) & 1U, d4 = (n >> 3) & 1U;
+    uint8_t p1 = d1 ^ d2 ^ d4, p2 = d1 ^ d3 ^ d4, p3 = d2 ^ d3 ^ d4;
+    uint8_t c = (uint8_t)(p1 | (p2 << 1) | (d1 << 2) | (p3 << 3) |
+                          (d2 << 4) | (d3 << 5) | (d4 << 6));
+    if (__builtin_parity(c)) c |= 0x80U;          /* toplam parite biti */
+    return c;
+}
+
+static uint8_t ham_dec(uint8_t c, uint8_t *fixed)
+{
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (c >> i) & 1U;
+    uint8_t syn = (uint8_t)((b[0] ^ b[2] ^ b[4] ^ b[6]) |
+                            ((b[1] ^ b[2] ^ b[5] ^ b[6]) << 1) |
+                            ((b[3] ^ b[4] ^ b[5] ^ b[6]) << 2));
+    if (__builtin_parity(c)) {                    /* tek sayıda hata: düzeltilebilir */
+        if (syn) c ^= (uint8_t)(1U << (syn - 1U));
+        (*fixed)++;
+    }                                             /* parite tamam + syn != 0: çift hata, CRC yakalar */
+    return (uint8_t)(((c >> 2) & 1U) | (((c >> 4) & 1U) << 1) |
+                     (((c >> 5) & 1U) << 2) | (((c >> 6) & 1U) << 3));
+}
+
+static void interleave8(const uint8_t *in, uint8_t *out)
+{
+    for (int i = 0; i < 8; i++) {
+        out[i] = 0;
+        for (int j = 0; j < 8; j++) out[i] |= (uint8_t)(((in[j] >> i) & 1U) << (7 - j));
+    }
+}
+
+/* 8 kodlanmış bayt -> 4 ham bayt */
+static void dec_block(const uint8_t *coded, uint8_t *raw, uint8_t *fixed)
+{
+    uint8_t cw[8];
+    for (int j = 0; j < 8; j++) {
+        cw[j] = 0;
+        for (int i = 0; i < 8; i++) cw[j] |= (uint8_t)(((coded[i] >> (7 - j)) & 1U) << i);
+    }
+    for (int k = 0; k < 4; k++) {
+        uint8_t hi = ham_dec(cw[2 * k], fixed);
+        uint8_t lo = ham_dec(cw[2 * k + 1], fixed);
+        raw[k] = (uint8_t)((hi << 4) | lo);
+    }
+}
 void modem_init(void)
 {
     for (int i = 0; i < 1024; i++) {
@@ -86,26 +134,39 @@ modem_status_t modem_send(const char *msg, uint8_t n, bool corrupt)
     if (msg == NULL || n == 0 || n > MODEM_MAX_PAYLOAD) return MODEM_ERR_PARAM;
     if (tx_active) return MODEM_ERR_BUSY;
 
+    uint8_t raw[52] = {0};
+    raw[0] = n;
+    memcpy(&raw[1], msg, n);
+    uint16_t crc = crc16_ccitt(raw, (uint32_t)n + 1U);
+    raw[n + 1] = (uint8_t)(crc >> 8);
+    raw[n + 2] = (uint8_t)(crc & 0xFF);
+
     uint16_t k = 0;
     for (int i = 0; i < PREAMBLE_BYTES; i++) tx_pkt[k++] = 0xAA;
     tx_pkt[k++] = SYNC_H;
     tx_pkt[k++] = SYNC_L;
 
-    uint16_t start = k;                       /* CRC: uzunluk + veri */
-    tx_pkt[k++] = n;
-    memcpy(&tx_pkt[k], msg, n);
-    k += n;
+    uint8_t blocks = (uint8_t)((n + 3U + 3U) / 4U);
+    for (uint8_t b = 0; b < blocks; b++) {
+        uint8_t cw[8];
+        for (int j = 0; j < 4; j++) {
+            uint8_t by = raw[4U * b + (uint8_t)j];
+            cw[2 * j]     = ham_enc(by >> 4);
+            cw[2 * j + 1] = ham_enc(by & 0x0FU);
+        }
+        interleave8(cw, &tx_pkt[k]);
+        k += 8;
+    }
 
-    uint16_t crc = crc16_ccitt(&tx_pkt[start], (uint32_t)n + 1U);
-    tx_pkt[k++] = (uint8_t)(crc >> 8);
-    tx_pkt[k++] = (uint8_t)(crc & 0xFF);
-
-    if (corrupt) tx_pkt[start + 1] ^= 0x01;   /* ilk veri baytinda 1 bit boz */
+    if (corrupt) {                               /* 6 bitlik ardışık hata (burst) */
+        for (int i = 20; i < 26; i++)
+            tx_pkt[PREAMBLE_BYTES + 2 + (i >> 3)] ^= (uint8_t)(0x80U >> (i & 7));
+    }
 
     tx_bits   = (uint32_t)k * 8U;
     bit_idx   = 0;
     sym_cnt   = 0;
-    tx_active = 1;                            /* en son: kesme artik okuyabilir */
+    tx_active = 1;
     return MODEM_OK;
 }
 
@@ -127,34 +188,39 @@ static void rx_bit(uint8_t b)
     rx_shift = (uint16_t)((rx_shift << 1) | b);
     if (++rx_bitcnt < 8) return;
     rx_bitcnt = 0;
-    uint8_t by = (uint8_t)rx_shift;
+    rx_coded[rx_cn++] = (uint8_t)rx_shift;
 
-    switch (rx_state) {
-    case RX_LEN:
-        if (by == 0 || by > MODEM_MAX_PAYLOAD) { rx_state = RX_HUNT; break; }
-        rx_buf[0] = by; rx_n = by; rx_idx = 0; rx_state = RX_DATA;
-        break;
-    case RX_DATA:
-        rx_buf[1 + rx_idx++] = by;
-        if (rx_idx >= rx_n) { rx_idx = 0; rx_crc = 0; rx_state = RX_CRC; }
-        break;
-    case RX_CRC:
-        rx_crc = (uint16_t)((rx_crc << 8) | by);
-        if (++rx_idx >= 2) {
-            rx_ok = (crc16_ccitt(rx_buf, (uint32_t)rx_n + 1U) == rx_crc);
-            if (rx_ok) st_ok++; else st_crc++;
-            rx_mavg = mg_n ? (mg_sum / (float)mg_n) : 0.0f;
-            rx_mmin = mg_min;
-            memcpy(rx_msg, &rx_buf[1], rx_n);
-            rx_msg[rx_n] = 0;
-            rx_len = rx_n;
-            rx_ready = 1;
+    if (rx_cn == 8 && rx_total == 0) {            /* ilk blok: uzunluğu öğren */
+        uint8_t raw[4], fx = 0;
+        dec_block(rx_coded, raw, &fx);
+        uint8_t len = raw[0];
+        if (len == 0 || len > MODEM_MAX_PAYLOAD) {
             rx_state = RX_HUNT;
             hist[0] = hist[1] = hist[2] = hist[3] = 0;
+            return;
         }
-        break;
-    default:
-        break;
+        rx_total = (uint8_t)(((len + 3U + 3U) / 4U) * 8U);
+    }
+
+    if (rx_total && rx_cn >= rx_total) {          /* tüm bloklar geldi */
+        uint8_t raw[52], fixed = 0;
+        for (uint8_t k = 0; k < rx_total / 8U; k++)
+            dec_block(&rx_coded[8U * k], &raw[4U * k], &fixed);
+
+        uint8_t n = raw[0];
+        uint16_t crc = (uint16_t)((raw[n + 1] << 8) | raw[n + 2]);
+        rx_ok = (crc16_ccitt(raw, (uint32_t)n + 1U) == crc);
+        if (rx_ok) st_ok++; else st_crc++;
+        rx_mavg = mg_n ? (mg_sum / (float)mg_n) : 0.0f;
+        rx_mmin = mg_min;
+
+        memcpy(rx_msg, &raw[1], n);
+        rx_msg[n] = 0;
+        rx_len = n;
+        rx_fixed = fixed;
+        rx_ready = 1;
+        rx_state = RX_HUNT;
+        hist[0] = hist[1] = hist[2] = hist[3] = 0;
     }
 }
 
@@ -183,7 +249,9 @@ static void rx_process(int16_t xi)
     if (rx_state == RX_HUNT) {
         if ((hist[ph] & 0xFFFFU) == SYNC_WORD) {
             lock_ph = (uint8_t)ph;
-            rx_state = RX_LEN;
+            rx_state = RX_BLK;
+            rx_cn = 0;
+            rx_total = 0;
             rx_bitcnt = 0;
             rx_shift = 0;
             st_sync++;
@@ -210,6 +278,7 @@ bool modem_rx_poll(modem_rx_t *out)
     if (!rx_ready) return false;
     out->crc_ok = rx_ok;
     out->len = rx_len;
+    out->fixed = rx_fixed;
     out->margin_avg = rx_mavg;
     out->margin_min = rx_mmin;
     memcpy(out->msg, rx_msg, (size_t)rx_len + 1U);

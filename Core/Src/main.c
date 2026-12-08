@@ -235,8 +235,8 @@ int main(void)
 
 	    modem_rx_t rx;
 	    if (modem_rx_poll(&rx)) {
-	        if (rx.crc_ok) printf("RX OK  (%u bayt): %s  [marj ort %.2f, min %.2f]\r\n",
-	                              rx.len, rx.msg, (double)rx.margin_avg, (double)rx.margin_min);
+	        if (rx.crc_ok) printf("RX OK  (%u bayt): %s  [marj ort %.2f, min %.2f, duzeltilen %u]\r\n",
+	                              rx.len, rx.msg, (double)rx.margin_avg, (double)rx.margin_min, rx.fixed);
 	        else           printf("RX CRC HATASI  [marj ort %.2f, min %.2f]\r\n",
 	                              (double)rx.margin_avg, (double)rx.margin_min);
 	    }

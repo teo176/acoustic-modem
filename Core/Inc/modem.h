@@ -19,6 +19,7 @@ typedef enum {
 typedef struct {
     bool    crc_ok;
     uint8_t len;
+    uint8_t fixed;
     float   margin_avg;
     float   margin_min;
     char    msg[MODEM_MAX_PAYLOAD + 1];
