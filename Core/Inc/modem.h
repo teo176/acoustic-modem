@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 /* ---- Ayarlar ---- */
-#define MODEM_BAUD          50
+#define MODEM_BAUD          100
 #define MODEM_F_BIT0        1200.0
 #define MODEM_F_BIT1        2200.0
 #define MODEM_MAX_PAYLOAD   48
