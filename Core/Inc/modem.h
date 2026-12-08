@@ -19,6 +19,8 @@ typedef enum {
 typedef struct {
     bool    crc_ok;
     uint8_t len;
+    float   margin_avg;
+    float   margin_min;
     char    msg[MODEM_MAX_PAYLOAD + 1];
 } modem_rx_t;
 
@@ -40,5 +42,8 @@ void           modem_tone_off(void);
 void           modem_rx_sample(int16_t s);
 void           modem_set_loopback(bool on);   /* true: kendi ciktisini dinler */
 bool           modem_rx_poll(modem_rx_t *out); /* mesaj varsa true doner */
+
+void modem_get_stats(uint32_t *sync, uint32_t *ok, uint32_t *crc);
+void modem_clear_stats(void);
 
 #endif

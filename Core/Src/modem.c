@@ -52,6 +52,8 @@ static volatile uint8_t rx_ready;
 static bool     rx_ok;
 static uint8_t  rx_len;
 static char     rx_msg[MODEM_MAX_PAYLOAD + 1];
+static float    mg_sum, mg_min = 1.0f, rx_mavg, rx_mmin;
+static uint32_t mg_n, st_sync, st_ok, st_crc;
 
 /* ------------------------------------------------------------------ */
 
@@ -140,6 +142,9 @@ static void rx_bit(uint8_t b)
         rx_crc = (uint16_t)((rx_crc << 8) | by);
         if (++rx_idx >= 2) {
             rx_ok = (crc16_ccitt(rx_buf, (uint32_t)rx_n + 1U) == rx_crc);
+            if (rx_ok) st_ok++; else st_crc++;
+            rx_mavg = mg_n ? (mg_sum / (float)mg_n) : 0.0f;
+            rx_mmin = mg_min;
             memcpy(rx_msg, &rx_buf[1], rx_n);
             rx_msg[rx_n] = 0;
             rx_len = rx_n;
@@ -181,8 +186,14 @@ static void rx_process(int16_t xi)
             rx_state = RX_LEN;
             rx_bitcnt = 0;
             rx_shift = 0;
+            st_sync++;
+            mg_sum = 0.0f; mg_n = 0; mg_min = 1.0f;
         }
     } else if (ph == lock_ph) {
+        float tot = s0 + s1;
+        float m = (tot > 1e-9f) ? fabsf(s1 - s0) / tot : 0.0f;
+        mg_sum += m; mg_n++;
+        if (m < mg_min) mg_min = m;
         rx_bit(d);
     }
 }
@@ -199,9 +210,21 @@ bool modem_rx_poll(modem_rx_t *out)
     if (!rx_ready) return false;
     out->crc_ok = rx_ok;
     out->len = rx_len;
+    out->margin_avg = rx_mavg;
+    out->margin_min = rx_mmin;
     memcpy(out->msg, rx_msg, (size_t)rx_len + 1U);
     rx_ready = 0;
     return true;
+}
+
+void modem_get_stats(uint32_t *sync, uint32_t *ok, uint32_t *crc)
+{
+    *sync = st_sync; *ok = st_ok; *crc = st_crc;
+}
+
+void modem_clear_stats(void)
+{
+    st_sync = st_ok = st_crc = 0;
 }
 
 /* --------------------------- Ses uretimi --------------------------- */

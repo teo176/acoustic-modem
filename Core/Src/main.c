@@ -194,6 +194,16 @@ int main(void)
 	            } else {
 	                printf("Mesaj 1..%d karakter olmali\r\n", MODEM_MAX_PAYLOAD);
 	            }
+
+	        } else if (strcmp(line, "stat") == 0) {
+	            uint32_t sy, ok, cr;
+	            modem_get_stats(&sy, &ok, &cr);
+	            printf("STAT: sync %lu, OK %lu, CRC hata %lu\r\n",
+	                   (unsigned long)sy, (unsigned long)ok, (unsigned long)cr);
+	        } else if (strcmp(line, "clr") == 0) {
+	            modem_clear_stats();
+	            printf("Sayaclar sifirlandi\r\n");
+
 	        } else if (strcmp(line, "m") == 0) {                  // <-- YENI 1
 	            float ones, rms; int16_t pk;
 	            pdm_stats(&ones, &rms, &pk);
@@ -225,8 +235,10 @@ int main(void)
 
 	    modem_rx_t rx;
 	    if (modem_rx_poll(&rx)) {
-	        if (rx.crc_ok) printf("RX OK  (%u bayt): %s\r\n", rx.len, rx.msg);
-	        else           printf("RX CRC HATASI\r\n");
+	        if (rx.crc_ok) printf("RX OK  (%u bayt): %s  [marj ort %.2f, min %.2f]\r\n",
+	                              rx.len, rx.msg, (double)rx.margin_avg, (double)rx.margin_min);
+	        else           printf("RX CRC HATASI  [marj ort %.2f, min %.2f]\r\n",
+	                              (double)rx.margin_avg, (double)rx.margin_min);
 	    }
   }
   /* USER CODE END 3 */
